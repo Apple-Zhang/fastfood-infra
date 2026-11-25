@@ -7,9 +7,12 @@ from .api import (
 )
 from .params import FastfoodParams, load_params, make_rbf_fastfood_params, save_params
 from .reference import exact_rbf_matvec
+from .torch_layer import FastfoodFeature, FastfoodSoftmaxClassifier
 
 __all__ = [
+    "FastfoodFeature",
     "FastfoodParams",
+    "FastfoodSoftmaxClassifier",
     "exact_rbf_matvec",
     "fastfood_apply",
     "fastfood_fwht",

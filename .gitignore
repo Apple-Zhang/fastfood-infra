@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# PyTorch / model artifacts
+*.pt
+*.pth
+*.ckpt
+
+# Demo outputs (keep source, ignore generated results)
+demo/results/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Profiling / benchmark artifacts
+benchmarks/results/*.nsys-rep
+benchmarks/results/*.sqlite
