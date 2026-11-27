@@ -21,7 +21,7 @@
 | N=4096 的 shared 缓冲（非总流量） | 8 KB | 16 KB（上限 32 KB） |
 | 论文性能声明 | A100-PCIe 1.1–1.4×、峰值 3.5×；H100-PCIe 1.0–1.3×、峰值 3.6×（相对 Dao，fp16） | 无声明；README 只给"相对 memcpy 的倍数" |
 
-**本地实测结论**：优化空间不仅存在，而且已被临时原型验证。保持 FP32 且输出逐位一致的 radix-4 + 阶段融合版本，在 RTX 3090、`B=256,N=4096,K=16` 上从 **330.75 µs 降至 246.78 µs（1.340×）**，40 registers、无 spill；详见 §5.2。该原型尚未合入库，不能等同于全 API 已提速。
+**本地实测结论**：优化空间不仅存在，而且已被临时原型验证。保持 FP32 且输出逐位一致的 radix-4 + 阶段融合版本，在 RTX 3090、`B=256,N=4096,K=16` 上从 **330.75 µs 降至 246.78 µs（1.340×）**，40 registers、无 spill；详见 §5.2。该算法随后已合入对齐的 N=4096 block-major 与独立 FWHT 路径，64 项测试通过；最终库内 transform 相对基线在 B=64/128/256 分别加速 **1.377×/1.370×/1.305×**。Dao 原型未采用，最终数据和边界见 `README.md`。
 
 ---
 
@@ -210,7 +210,7 @@ result_imgs/*_runtime*.pdf, *_speedup*.pdf, BF16_*.pdf
 
 ### 5.1 建议迁移
 
-**M1. 跨 warp shared 转置 + warp shuffle 的 stage 分解（Dao，潜在收益最大但尚未本地实测）**
+**M1. 跨 warp shared 转置 + warp shuffle 的 stage 分解（Dao，已完成原型但未采用）**
 对 N=4096/512 线程/8 float 每线程：3 个寄存器 stage（stride 1,2,4）→ 5 个 `__shfl_xor_sync` stage（stride 8…128）→ shared exchange → 4 个 warp-bit stage（stride 256…2048）→ shared exchange 换回 → 0 个 chunk stage。合计 12 stage、**4 次 barrier**；每次 exchange 写读各 16 KiB，两次合计 **64 KiB/FWHT**。
 相对基线，每 FWHT 的 barrier 从 11 降为 4，stage 相关 shared 流量从 352 KiB 降为约 64 KiB。**[I]** 若在 Fastfood 中保留寄存器数据、只在第一次变换后写 shared 供 `Pi` gather，再读回寄存器做第二次变换，整块静态 shared 流量可估算为约 160 KiB（两次 exchange 共 128 KiB + `Pi` 前写/读 32 KiB），但需额外 shuffle、寄存器和索引成本，不能直接换算成延迟。独立 FWHT 包含 global 输入输出，且 390 GB/s 并非 3090 峰值，不能据此声称它已带宽受限，也不能用它外推 fused 内部 FWHT 的成本。
 实现要点：`exchange_smem_pre` 的 `row_t = tid % nWarps, col_t = tid / nWarps` 转置 + `col ^ row` swizzle（`fast_hadamard_transform_common.h:165-194`）。
@@ -244,11 +244,13 @@ HadaCore 用 `cp.async` + `evict_first`（`:109-136`）。本地 sign-load 需�
 
 改动仅包括：sign-load 与首个 H4 融合；用 `float2` 承载 radix-4，把 stride 4…2048 的 10 轮 shared stage 合为 5 轮；`Pi/G` 与第二次首个 H4 融合并使用 `int4/float4` 参数读；用 `__fmul_rn` 明确保留乘法舍入边界。最后一轮 FWHT 与 cosine **尚未**融合。静态计数为 shared **768→384 KiB/(row,block)**、barrier **24→12**。不强制 `__fmul_rn` 时，编译器会把 `G` 乘法与后续加法合成 FFMA：结果为 255.98 µs、最大绝对差 `1.69e-7`，虽仍很小，但不再逐位一致。
 
-边界：这里只验证了对齐的 `d=N=4096`、B=256、显式 transform。B=64/128、非对齐/通用 N、reduce/apply、RTX 4090 和完整 pytest 集成尚未验证；临时 A/B 的 1.340× 不能直接写成库的全场景加速。不过它证明在**不改变当前 FP32 数值结果**的前提下，结构优化已有实质收益。进一步融合末级与 cosine/dot 可把静态模型降到约 352 KiB、11 barrier，但必须重新检查寄存器和 occupancy。
+边界：原型当时只验证对齐的 `d=N=4096`、B=256、显式 transform，因此 1.340× 不能直接写成全场景加速。随后该算法已合入对齐 N=4096 的 block-major transform/reduce/apply 和独立 FWHT，保留非对齐与通用 N 回退；64 项 pytest 通过，并补测 B=64/128/256。最终库内数字与原型不同，应以 `README.md` 和优化后 JSON 为准；RTX 4090 仍未实测。进一步融合末级与 cosine/dot 可把静态模型降到约 352 KiB、11 barrier，但尚未实现，必须重新检查寄存器和 occupancy。
+
+**Dao 风格完整 block A/B（后续实测）**：在同一临时 harness、同一轮 radix-4 为 241.66 µs 时，未优化标量交换的 512-thread 版本为 586.75 µs；采用官方 `float4 + row_t/col_t + XOR swizzle` 后为 420.86 µs；改成官方 N=4096 的 256 threads、16 floats/线程、4 chunks 后为 **336.90 µs（radix-4 的 0.717×）**。两种交换实现及两种线程配置都与 radix-4 逐位一致；256-thread 版本为 48 registers、STACK/LOCAL=0。结论是完整 Fastfood block 中 shuffle、交换和寄存器成本超过 shared 节省，**不采用 Dao 路线，保留 radix-4**。
 
 **cosine 微基准**：当前 cubin 的 SASS 没有 `MUFU`，标准 `cosf` 主路径是范围约化 + 多项式 FFMA，而不是直接 `MUFU.COS`。但 16.78M features 的临时 A/B 显示：逐 feature 物化输出时 `cosf=165.74 µs`、`__cosf=165.89 µs`（约 1.0×）；只做归约输出时为 `84.85→79.87 µs`（**1.062×**）。`[-4π,4π]` 上 fast 版本相对标准版最大绝对差约 `1.25e-6`，这不覆盖任意 gamma 的大参数。因此 `__cosf` 只能是可选精度/性能开关，不是当前主优化方向，更不应全局开启 `--use_fast_math`。
 
-**reduce/apply 的下一步**：现有 autotune 在本机三个 batch 上仍选择 512 threads、`rows_per_tile=1`，说明仅扫描现有参数没有额外收益。reduce 的 R-row tile 当前使用 `(R+2)N` shared；可改成逐行 sign-load、只保留 `work/permuted/accumulator`，固定为 `3N`。目标 N=4096 时，R=2 可从 64 降至 48 KiB，R=4 可从 96 降至 48 KiB，同时每 R 行只做一次 atomicAdd；能否抵消 CTA 数减少需 A/B。独立计时还显示，以 transform 时间为保守下界，fused 的理想加速约 1.24–1.30×；要接近 2×，必须先优化两次 FWHT 主体，而不是只优化最后 dot/atomic。
+**reduce/apply 的实施结果**：reduce R-row tile 已从 `(R+2)N` 改为逐行 sign-load、只保留 `work/permuted/accumulator` 的 `3N`。目标 N=4096 时，R=2 从 64 降至 48 KiB，R=4 从 96 降至 48 KiB，每 R 行只做一次 atomicAdd；tiled kernel 为 34 registers、STACK/LOCAL=0。R=1 仍在三个 batch 上最快，所以默认不变；R=2/4 的默认 threads 已从 1024 改为实测更好的 512。最终 fused 加速仍为 1.13–1.33×，未达到 2×，主体 FWHT/cos 仍是后续优化重点。
 
 ### 5.3 不能直接迁移
 
@@ -259,14 +261,14 @@ HadaCore 用 `cp.async` + `evict_first`（`:109-136`）。本地 sign-load 需�
 | `movmatrix.sync.aligned.m8n8.trans.b16` | 16-bit 专用指令，无 FP32 等价物；FP32 只能用 shuffle 或 shared 转置（M1 已覆盖） |
 | Hadamard 常量折入归一化 | HadaCore 输出 `H/√N`（§2.3），本地需要未归一化 `H`（README:13）。若迁移这个思路，需把 `1/√N` 还原并并入 `1/(σ√N)` 与 `sqrt(2/D)`；数学上可行，但会失去"常量即矩阵"的省寄存器优势 |
 | Hopper 相关 | HadaCore **没有**用 TMA/wgmma，且论文自述 H100 结果更差、开发聚焦 pre-Hopper（`main.tex:232`）。这对 3090/4090 是**好消息**（sm_86/89 正是其目标），但也意味着没有 Hopper 经验可借 |
-| shape/语义 | 两者都是"独立张量的单次变换"；Fastfood 一个 block 是 `H G Π H`（两次不同对角/置换）+ 16 个 block 共享 X。直接调用库会插入 global 往返：B=256/N=4096 的 X 是 4 MiB，32 次调用 = 256 MiB ≈ 287 µs @935 GB/s，已接近当前 fused 的全部 320 µs。**只能借分解思路，不能借调用边界** |
+| shape/语义 | 两者都是"独立张量的单次变换"；Fastfood 一个 block 是 `H G Π H`（两次不同对角/置换）+ 16 个 block 共享 X。直接调用库会插入 global 往返：B=256/N=4096 的 X 是 4 MiB，32 次调用 = 256 MiB ≈ 287 µs @935 GB/s，已接近优化前 fused 的全部 320 µs。**只能借分解思路，不能借调用边界** |
 
-### 5.4 需要实测才能定的问题
+### 5.4 后续仍需研究的问题
 
-1. **[I]** FP32 下 `sign*x + other` 可用一条 FFMA 完成，但是否比 shared 的 `a±b` 净胜仍取决于 shuffle 吞吐、延迟与占用；9 个 shuffle stage 的成本不能忽略。
-2. 512 线程 + 16 warp 的转置交换是否出现 bank conflict；256 线程（Dao 的选择、16 float/线程）是否更快。
-3. M1 需要让 8–16 个 float 常驻寄存器，再加上交换索引，可能超过 3 CTA/SM 所对应的约 42 regs 边界；必须检查 spill 和 occupancy。
-4. `Pi` gather 的真实占比尚未量化；随机访问的真实冲突、cosine、atomics 各占多少仍需 profiler。radix-4 原型已证明无需先解决随机 `Pi` 也能取得明显收益。
+1. 末级 FWHT 与 cosine/dot 融合能否在保持 3 CTA/SM、无 spill 的前提下继续提速；静态流量收益不等于实际收益。
+2. 优化后 kernel 的 shared、shuffle、cosine、atomics 和 HBM 占比仍需可信 profiler；当前 ncu 阻塞，不能填写百分比。
+3. reduce 的 deterministic split-reduction 是否值得额外 workspace 和第二趟归约，需要与当前 atomic 版本做精度、显存和延迟对照。
+4. Dao 路线在完整 Fastfood block 上已完成两组交换实现和两组线程配置的 A/B，均慢于 radix-4，不再列为当前优化主线。
 
 ---
 
@@ -279,12 +281,13 @@ HadaCore 用 `cp.async` + `evict_first`（`:109-136`）。本地 sign-load 需�
 - Dao 库无独立论文；唯一一手材料是代码；commit `d1a56ee` 的对标关系来自 HadaCore 的 bib。
 - Dao 代码 fp32 的 `kNElts=4`；N=4096 时 `kNChunks=4`、总计 16 float/线程、1 CTA/行、4 次 `__syncthreads`、16 KB shared 缓冲、输出未归一化。
 - 本地 `fwht_shared` 每 stage 一次 barrier，N=4096 时 11 次/transform；完整 block 加上 sign 和 permutation 为 24 次。
-- 原仓库 61 项 pytest 在本机全部通过；当前实现的 autotune 仍选择 512 threads 和单 row tile。
-- 临时 radix-4 + 融合原型在目标 B=256 上取得 1.340×、40 regs、无 spill、全部输出逐位一致；尚未合入库。
+- 优化后 64 项 pytest 在本机全部通过；默认 transform/reduce/apply 仍以 512 threads 和单 row reduce 为最佳配置。
+- 临时 radix-4 + 融合原型在目标 B=256 上取得 1.340×、40 regs、无 spill、全部输出逐位一致；算法已合入库，最终全库基准见 `README.md` 和优化后 JSON。
+- Dao 官方 256-thread/4-chunk 完整 block 原型为 336.90 µs，慢于同轮 radix-4 的 241.66 µs，输出逐位一致；未采用。
 
 **推断（未实测，需 ncu 或 A/B 验证）**
 
-- Dao 风格 M1 可能进一步减少 shared 和 barrier，但 shuffle/寄存器代价与具体倍数未知；独立 FWHT 的 global 计时不能外推 fused 内部成本。
+- 末级 FWHT 与 cosine/dot 融合可能继续减少 shared，但实际寄存器/occupancy 代价未知。
 - in-place 可能通过减少 cache 占用改善独立 FWHT，但不会减少理论 HBM 读写次数。
 - `Pi` gather、cosine 和 atomics 的硬件占比仍未量化；随机 `Pi` 不能靠 XOR swizzle 普遍消除冲突。
 

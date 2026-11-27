@@ -18,19 +18,28 @@ __global__ void fwht_local_kernel(
     const int chunk = blockIdx.y;
     const int64_t offset = static_cast<int64_t>(row) * n + chunk * local_n;
     float4* values4 = reinterpret_cast<float4*>(values);
-    if ((reinterpret_cast<uintptr_t>(input + offset) & 15) == 0) {
+    const bool aligned_input = (reinterpret_cast<uintptr_t>(input + offset) & 15) == 0;
+    if (local_n == 4096 && aligned_input) {
         const float4* input4 = reinterpret_cast<const float4*>(input + offset);
         for (int index = threadIdx.x; index < local_n / 4; index += blockDim.x) {
-            values4[index] = input4[index];
+            values4[index] = fwht_first_two_stages(input4[index]);
         }
+        __syncthreads();
+        fwht_shared_radix4_n4096(values);
     } else {
-        for (int index = threadIdx.x; index < local_n; index += blockDim.x) {
-            values[index] = input[offset + index];
+        if (aligned_input) {
+            const float4* input4 = reinterpret_cast<const float4*>(input + offset);
+            for (int index = threadIdx.x; index < local_n / 4; index += blockDim.x) {
+                values4[index] = input4[index];
+            }
+        } else {
+            for (int index = threadIdx.x; index < local_n; index += blockDim.x) {
+                values[index] = input[offset + index];
+            }
         }
+        __syncthreads();
+        fwht_shared(values, local_n);
     }
-    __syncthreads();
-
-    fwht_shared(values, local_n);
 
     float4* output4 = reinterpret_cast<float4*>(output + offset);
     for (int index = threadIdx.x; index < local_n / 4; index += blockDim.x) {

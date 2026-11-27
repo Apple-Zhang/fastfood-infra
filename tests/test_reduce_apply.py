@@ -86,6 +86,19 @@ def test_cuda_reduce_row_tile_configs(rows_per_tile: int) -> None:
     assert relative_error(actual.cpu(), expected) < 1e-3
 
 
+def test_target_reduce_row_tiles_match_single_row() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    params = make_rbf_fastfood_params(d=4000, D=65536, gamma=0.01, seed=45, device="cuda")
+    generator = torch.Generator().manual_seed(47)
+    x = torch.randn(7, params.d, generator=generator, dtype=torch.float32).cuda()
+    r = torch.randn(7, generator=generator, dtype=torch.float32).cuda()
+    expected = fastfood_reduce(x, r, params, rows_per_tile=1)
+    for rows_per_tile in (2, 4):
+        actual = fastfood_reduce(x, r, params, rows_per_tile=rows_per_tile)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
 def test_cuda_apply_block_major_matches_dense() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")

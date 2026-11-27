@@ -33,3 +33,15 @@ def test_cuda_transform_matches_dense_matrix(d: int, D: int, block_major: bool) 
     expected = math.sqrt(2.0 / D) * torch.cos(x @ v.T + params.bias.cpu())
     actual = fastfood_transform(x.cuda(), params, block_major=block_major)
     assert relative_frobenius(actual.cpu(), expected) < 1e-3
+
+
+@pytest.mark.parametrize("d", [4000, 4096])
+def test_target_block_major_matches_register_x_exactly(d: int) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    params = make_rbf_fastfood_params(d=d, D=65536, gamma=0.01, seed=29, device="cuda")
+    generator = torch.Generator().manual_seed(31)
+    x = torch.randn(3, d, generator=generator, dtype=torch.float32).cuda()
+    block_major = fastfood_transform(x, params, block_major=True)
+    register_x = fastfood_transform(x, params, block_major=False)
+    torch.testing.assert_close(block_major, register_x, rtol=0.0, atol=0.0)

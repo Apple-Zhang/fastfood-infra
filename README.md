@@ -6,6 +6,8 @@
 
 如果想看 Fastfood 如何以 `torch.Tensor` 输入/输出接入 PyTorch，并在 MNIST/CIFAR-10 上训练 softmax 多分类模型，请直接查看 [`demo/README.md`](demo/README.md)。
 
+完整的数学推导、baseline、逐步优化、数值语义、CUDA 资源和 profiling 记录见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md)。
+
 ## 数学约定
 
 令
@@ -19,9 +21,11 @@ N = next_power_of_2(d),  K = D / N,  D % N == 0.
 每个 Fastfood block 定义为：
 
 ```text
-V_j = (1 / (sigma * sqrt(N))) S_j H G_j Pi_j H B_j,
-V = [V_1; ...; V_K] ∈ R^(D x d),
-Phi = sqrt(2/D) cos(X_pad @ V.T + bias).
+V_j = (1 / (sigma * sqrt(N))) S_j H G_j Pi_j H B_j,  # N x N
+V_pad = [V_1; ...; V_K] ∈ R^(D x N),
+V = V_pad[:, :d] ∈ R^(D x d),
+Phi = sqrt(2/D) cos(X_pad @ V_pad.T + bias)
+    = sqrt(2/D) cos(X @ V.T + bias).
 ```
 
 算子严格按右到左作用。`Pi_params[j, n]` 是 zero-based source index：
@@ -37,7 +41,7 @@ Phi = sqrt(2/D) cos(X_pad @ V.T + bias).
 - `G_params/S_params [K,N]`：FP32；
 - `bias [D]`：FP32。
 
-目标尺寸 `N=4096, K=16, D=65536` 的参数总量约 1.07 MiB。
+目标尺寸 `N=4096, K=16, D=65536` 的参数总量为 1,114,112 bytes（1.0625 MiB）。
 
 ### RBF scale 与随机参数
 
@@ -171,12 +175,12 @@ RBF synthetic 测试使用同一最大参数集的嵌套前缀，结果为：
 ## Benchmark 与 autotune
 
 ```bash
-python benchmarks/bench_fastfood.py \
+python -m benchmarks.bench_fastfood \
   --d 4096 --D 65536 --batch-sizes 64 128 256 \
   --output benchmarks/results/rtx3090_optimized_b64_b128_b256.json
 
 # 额外扫描 threads、rows_per_tile；transform/apply 的 loop order 始终分别 benchmark
-python benchmarks/bench_fastfood.py --autotune
+python -m benchmarks.bench_fastfood --autotune
 ```
 
 脚本强制 warmup ≥20、repeat ≥100，使用 CUDA events，参数和 dense projection 初始化均在计时之外，不在单次计时内调用 host synchronization，并禁用 TF32。输出包含 GPU、CC、d/D/B、dtype、median/mean/min、有效 GB/s、有效 GFLOP/s、是否物化 Phi 和 speedup。
@@ -204,9 +208,9 @@ python benchmarks/bench_fastfood.py --autotune
 
 ### 目标达成情况与瓶颈归因
 
-- **Roofline 目标已达到。** B256 的 X+Phi 最小流量约 68 MiB；按 3090 935 GB/s 估算下界约 73 µs，245.76 µs 是约 3.37× 下界，进入要求的 3–4× 区间和 200–250 µs stretch 范围。默认 block-major 为换取并行度会逻辑重读 X；row-major 虽只读一次 X，但实测更慢。
+- **Roofline 工程目标已达到。** B256 的 X+Phi 最小流量约 68 MiB；按 3090 约 935 GB/s 的公称带宽估算下界约 76.3 µs，245.76 µs 是约 3.22× 下界，处于要求的 3–4× 区间和 200–250 µs stretch 范围。该模型不是实测 HBM 利用率；默认 block-major 为换取并行度会逻辑重读 X，row-major 虽只读一次 X 但实测更慢。
 - **Fused 2× 目标尚未达到。** 当前 speedup 为 1.13–1.33×。fused 仍必须执行两次 FWHT、permutation 和 cosine；后续优化仍应先降低这一主体的成本，而不是只优化最后的 dot/atomic。
-- **已确认的事实**：64 项测试、CUDA-event 延迟、无完整 Phi 分配、无 local-memory spill、双架构 cubin 和 dense/materialized speedup 均已验证。N=4096 快路径与 register-X 的逐位一致性也已覆盖。
+- **已确认的事实**：64 项测试、CUDA-event 延迟、无完整 Phi 分配、`LOCAL:0` 资源审计、双架构 cubin 和 dense/materialized speedup 均已验证；`transform_single` 仍报告 `STACK:32`，详细边界见 `IMPLEMENTATION.md`。N=4096 快路径与 register-X 的逐位一致性也已覆盖。
 - **Dao 风格原型未采用**：官方 256-thread/4-chunk 交换方式在完整 Fastfood block 上为 336.90 µs，慢于同轮 radix-4 的 241.66 µs，尽管输出逐位一致。详细数据见 `benchmarks/hadamard-transform-research.md`。
 - **尚未量化的硬件归因**：random permutation shared gather、shared exchange、cosine 和 atomic 各占多少，当前不能给出百分比。有效 bandwidth 低于理论峰值并不足以单独证明具体瓶颈。
 - **Nsight Compute 阻塞**：本机 Nsight Compute 2024.3.2 对 `ncu --query-metrics` 也返回 127，没有生成可信报告。因此没有填写 HBM/L2/shared throughput、SM/SFU utilization 或 occupancy 的虚构数值。

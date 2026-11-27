@@ -24,54 +24,36 @@ __global__ void fastfood_reduce_kernel(
     float projection_scale,
     float output_scale) {
     extern __shared__ float shared[];
-    float* x = shared;
-    float* work = shared + rows_per_tile * n;
+    float* accumulator = shared;
+    float* work = shared + n;
     float* permuted = work + n;
     const int block = blockIdx.y;
     const int first_row = blockIdx.x * rows_per_tile;
-    const bool tiled = rows_per_tile > 1;
 
-    for (int local_row = 0; local_row < rows_per_tile; ++local_row) {
-        const int row = first_row + local_row;
-        if (row < rows) {
-            load_padded_row(X + static_cast<int64_t>(row) * d, x + local_row * n, d, n);
-        }
+    for (int index = threadIdx.x; index < n; index += blockDim.x) {
+        accumulator[index] = 0.f;
     }
-    if (tiled) {
-        __syncthreads();
-    }
-
     for (int local_row = 0; local_row < rows_per_tile; ++local_row) {
         const int row = first_row + local_row;
         if (row >= rows) {
             continue;
         }
-        fastfood_block(
-            x + local_row * n, work, permuted, B_params, Pi_params, G_params, block, n);
+        fastfood_single_block(
+            X + static_cast<int64_t>(row) * d,
+            work, permuted, B_params, Pi_params, G_params, block, d, n);
         const float weight = r[row] * output_scale;
         const int parameter_offset = block * n;
         for (int index = threadIdx.x; index < n; index += blockDim.x) {
             const int parameter_index = parameter_offset + index;
             const float projection = projection_scale * S_params[parameter_index] * permuted[index];
-            const float contribution = weight * cosf(projection + bias[parameter_index]);
-            if (tiled) {
-                if (local_row == 0) {
-                    x[index] = contribution;
-                } else {
-                    x[index] += contribution;
-                }
-            } else {
-                atomicAdd(output + parameter_index, contribution);
-            }
+            accumulator[index] += weight * cosf(projection + bias[parameter_index]);
         }
     }
 
-    if (tiled) {
-        __syncthreads();
-        const int parameter_offset = block * n;
-        for (int index = threadIdx.x; index < n; index += blockDim.x) {
-            atomicAdd(output + parameter_offset + index, x[index]);
-        }
+    __syncthreads();
+    const int parameter_offset = block * n;
+    for (int index = threadIdx.x; index < n; index += blockDim.x) {
+        atomicAdd(output + parameter_offset + index, accumulator[index]);
     }
 }
 
@@ -167,9 +149,9 @@ torch::Tensor reduce_cuda(
         ? 1
         : static_cast<int>(rows_per_tile_override);
     const int row_tiles = (rows + rows_per_tile - 1) / rows_per_tile;
-    const int default_threads = n >= 4096 ? (rows_per_tile == 1 ? 512 : 1024) : fwht_threads(n);
+    const int default_threads = n >= 4096 ? 512 : fwht_threads(n);
     const int threads = threads_override == 0 ? default_threads : threads_override;
-    const int shared_arrays = rows_per_tile == 1 ? 2 : rows_per_tile + 2;
+    const int shared_arrays = rows_per_tile == 1 ? 2 : 3;
     const int shared_bytes = shared_arrays * n * sizeof(float);
     TORCH_CHECK(shared_bytes <= 100 * 1024,
                 "rows_per_tile exceeds the sm_86/sm_89 shared-memory limit")

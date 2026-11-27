@@ -36,6 +36,33 @@ inline __device__ void fwht_shared(float* values, int n) {
     }
 }
 
+inline __device__ void fwht_shared_radix4_n4096(float* values) {
+    constexpr int n = 4096;
+    for (int stride = 4; stride < n; stride <<= 2) {
+        const int low_mask = stride / 2 - 1;
+        for (int unit = threadIdx.x; unit < n / 8; unit += blockDim.x) {
+            const int index = ((unit & ~low_mask) << 3) + ((unit & low_mask) << 1);
+            const float2 a = *reinterpret_cast<float2*>(values + index);
+            const float2 b = *reinterpret_cast<float2*>(values + index + stride);
+            const float2 c = *reinterpret_cast<float2*>(values + index + 2 * stride);
+            const float2 d = *reinterpret_cast<float2*>(values + index + 3 * stride);
+            const float2 ab_sum = make_float2(a.x + b.x, a.y + b.y);
+            const float2 ab_difference = make_float2(a.x - b.x, a.y - b.y);
+            const float2 cd_sum = make_float2(c.x + d.x, c.y + d.y);
+            const float2 cd_difference = make_float2(c.x - d.x, c.y - d.y);
+            *reinterpret_cast<float2*>(values + index) = make_float2(
+                ab_sum.x + cd_sum.x, ab_sum.y + cd_sum.y);
+            *reinterpret_cast<float2*>(values + index + stride) = make_float2(
+                ab_difference.x + cd_difference.x, ab_difference.y + cd_difference.y);
+            *reinterpret_cast<float2*>(values + index + 2 * stride) = make_float2(
+                ab_sum.x - cd_sum.x, ab_sum.y - cd_sum.y);
+            *reinterpret_cast<float2*>(values + index + 3 * stride) = make_float2(
+                ab_difference.x - cd_difference.x, ab_difference.y - cd_difference.y);
+        }
+        __syncthreads();
+    }
+}
+
 inline __device__ float block_reduce_sum(float value, float* scratch) {
     __syncthreads();
     const int lane = threadIdx.x & 31;
@@ -92,7 +119,45 @@ inline __device__ void fastfood_single_block(
     int d,
     int n) {
     const int offset = block * n;
-    if ((d & 3) == 0 && (reinterpret_cast<uintptr_t>(input) & 15) == 0) {
+    const bool aligned_input = (d & 3) == 0 && (reinterpret_cast<uintptr_t>(input) & 15) == 0;
+    const bool aligned_parameters = (reinterpret_cast<uintptr_t>(B_params) & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(Pi_params) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(G_params) & 15) == 0;
+    if (n == 4096 && aligned_input && aligned_parameters) {
+        const float4* input4 = reinterpret_cast<const float4*>(input);
+        const uchar4* signs4 = reinterpret_cast<const uchar4*>(B_params + offset);
+        const int4* permutation4 = reinterpret_cast<const int4*>(Pi_params + offset);
+        const float4* scale4 = reinterpret_cast<const float4*>(G_params + offset);
+        float4* work4 = reinterpret_cast<float4*>(work);
+        float4* permuted4 = reinterpret_cast<float4*>(permuted);
+        const int input_vectors = d / 4;
+        for (int index = threadIdx.x; index < n / 4; index += blockDim.x) {
+            const float4 value = index < input_vectors
+                ? input4[index]
+                : make_float4(0.f, 0.f, 0.f, 0.f);
+            const uchar4 signs = signs4[index];
+            work4[index] = fwht_first_two_stages(make_float4(
+                signs.x ? value.x : -value.x,
+                signs.y ? value.y : -value.y,
+                signs.z ? value.z : -value.z,
+                signs.w ? value.w : -value.w));
+        }
+        __syncthreads();
+        fwht_shared_radix4_n4096(work);
+        for (int index = threadIdx.x; index < n / 4; index += blockDim.x) {
+            const int4 source = permutation4[index];
+            const float4 scale = scale4[index];
+            permuted4[index] = fwht_first_two_stages(make_float4(
+                __fmul_rn(work[source.x], scale.x),
+                __fmul_rn(work[source.y], scale.y),
+                __fmul_rn(work[source.z], scale.z),
+                __fmul_rn(work[source.w], scale.w)));
+        }
+        __syncthreads();
+        fwht_shared_radix4_n4096(permuted);
+        return;
+    }
+    if (aligned_input) {
         const float4* input4 = reinterpret_cast<const float4*>(input);
         const uchar4* signs4 = reinterpret_cast<const uchar4*>(B_params + offset);
         float4* work4 = reinterpret_cast<float4*>(work);
