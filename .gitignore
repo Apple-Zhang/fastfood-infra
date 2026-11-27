@@ -5,10 +5,23 @@ __pycache__/
 *.pyd
 .Python
 *.so
+*.dylib
 *.egg
 *.egg-info/
 dist/
 build/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Windows CUDA / MSVC extension leftovers
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.obj
 
 # PyTorch / model artifacts
 *.pt
@@ -32,6 +45,5 @@ Thumbs.db
 # Jupyter
 .ipynb_checkpoints/
 
-# Profiling / benchmark artifacts
-benchmarks/results/*.nsys-rep
-benchmarks/results/*.sqlite
+# Benchmark / profiling outputs (machine-local JSON, nsys, ncu)
+benchmarks/results/
